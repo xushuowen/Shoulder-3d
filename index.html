@@ -239,10 +239,31 @@ function applyPose(p) {
   const abd = pose.abd, flex = pose.flex;
   const d = armDir(abd, flex);
   const elevDeg = THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(-d.y, -1, 1)));
-  const scapElev = (d.z < -0.2 && abd < 45) ? elevDeg * 0.25 : elevDeg;
+  // v12 continuity: extension engages only 25% of the rhythm, but the old
+  // hard threshold (d.z < -0.2 && abd < 45) jumped scapDeg by ~1.7deg in one
+  // frame at flex -11.5deg. Blend the factor smoothly instead; endpoints
+  // unchanged (full extension still 25%, horizontal abduction still 100%).
+  const extK = smoothstep(-0.05, -0.35, d.z) * smoothstep(60, 30, abd);
+  const scapElev = elevDeg * (1 - 0.75 * extK);
   const scapDeg = scapularDeg(scapElev);
   let axis = new THREE.Vector3(0, -1, 0).cross(d);
-  if (axis.lengthSq() < 1e-8) axis.set(0, 0, -1); else axis.normalize();
+  if (axis.lengthSq() >= 1e-12) {
+    axis.normalize();
+  } else if (elevDeg > 90) {
+    // v12 continuity: at elevation 180deg the cross product vanishes and the
+    // old fallback axis (0,0,-1) was wrong for flexion, whose limit axis is
+    // (-1,0,0) -- the whole shoulder group (scapula 60deg, humerus 180deg,
+    // clavicle target) jumped in one frame at the flexion endpoint, held
+    // during the end pause, then jumped back (numeric: 208mm landmark pop).
+    // Use the Euler-composition axis q = qz(-abd) * qx(-flex), whose vector
+    // part is the continuous limit axis for planar endpoints (flexion 180 ->
+    // (-1,0,0), abduction 180 -> (0,0,-1), matching the approaching axis).
+    const ha = THREE.MathUtils.degToRad(abd) / 2, hf = THREE.MathUtils.degToRad(flex) / 2;
+    axis.set(-Math.cos(ha) * Math.sin(hf), Math.sin(ha) * Math.sin(hf),
+             -Math.cos(hf) * Math.sin(ha)).normalize();
+  } else {
+    axis.set(0, 0, -1); // elevation ~0: rotation angle ~0, axis irrelevant
+  }
   const elevRad = THREE.MathUtils.degToRad(elevDeg);
   const scapRad = THREE.MathUtils.degToRad(scapDeg);
   const axialRad = THREE.MathUtils.degToRad(pose.axial);
@@ -474,12 +495,16 @@ const MOTIONS = [
     pose: t => ({ abd: 45 - 65*t, flex: 15*t, axial: 0, scapT: [0,0,0] }),
     readout: p => '內收：外展角 ' + Math.round(p.abd) + '°（45°→-20° 跨身體）' },
   { key: 'horizAdd', label: '水平內收', range: '0–90°', dur: 2.8,
-    pose: t => t < 0.3 ? { abd: 90*(t/0.3), flex: 0, axial: 0, scapT: [0,0,0] }
-                        : { abd: 90, flex: 90*((t-0.3)/0.7), axial: 0, scapT: [0,0,0] },
+    // v12: blend raise -> horizontal segments over a window so velocity
+    // direction rounds the corner instead of jerking at the segment join.
+    pose: t => { const w = smoothstep(0.05, 0.55, t);
+      return { abd: Math.min(90, 90*(t/0.3))*(1-w) + 90*w,
+               flex: Math.max(0, 90*((t-0.3)/0.7))*w, axial: 0, scapT: [0,0,0] }; },
     readout: p => '水平內收 ' + Math.round(Math.max(0, p.flex)) + '°（外展 90° 姿勢，0–90°）' },
   { key: 'horizAbd', label: '水平外展', range: '0–40°', dur: 2.4,
-    pose: t => t < 0.35 ? { abd: 90*(t/0.35), flex: 0, axial: 0, scapT: [0,0,0] }
-                         : { abd: 90, flex: -40*((t-0.35)/0.65), axial: 0, scapT: [0,0,0] },
+    pose: t => { const w = smoothstep(0.10, 0.60, t);
+      return { abd: Math.min(90, 90*(t/0.35))*(1-w) + 90*w,
+               flex: Math.min(0, -40*((t-0.35)/0.65))*w, axial: 0, scapT: [0,0,0] }; },
     readout: p => '水平外展 ' + Math.round(Math.max(0, -p.flex)) + '°（外展 90° 姿勢，0–40°）' },
   { key: 'extRot', label: '外轉', range: '0–90°', dur: 2.2,
     pose: t => ({ abd: 0, flex: 0, axial: 90*t, scapT: [0,0,0] }),
@@ -620,9 +645,16 @@ addEventListener('pointermove', e => {
   const latAlign = -right.x;  // front view ~-0.98: drag left (dx<0) -> abduction+
   const antAlign = right.z;   // side view ~+-1: anterior is screen-horizontal
   const sideK = THREE.MathUtils.clamp((Math.abs(antAlign) - 0.5) * 2, 0, 1);
-  const abd = THREE.MathUtils.clamp(pose.abd + dx * DRAG_GAIN * latAlign, -25, 120);
+  // v12 continuity: if an animation left the pose beyond the drag range
+  // (e.g. flexion/abduction 180deg), clamping to 120 snapped the model in
+  // one frame on first drag. Expand the clamp to include the current pose:
+  // the user can drag back down gradually but not increase past where the
+  // animation left it.
+  const abd = THREE.MathUtils.clamp(pose.abd + dx * DRAG_GAIN * latAlign,
+    Math.min(-25, pose.abd), Math.max(120, pose.abd));
   const flex = THREE.MathUtils.clamp(
-    pose.flex + (-dy + dx * antAlign * sideK) * DRAG_GAIN, -40, 120);
+    pose.flex + (-dy + dx * antAlign * sideK) * DRAG_GAIN,
+    Math.min(-40, pose.flex), Math.max(120, pose.flex));
   applyPose({ abd, flex });
 });
 function endBonePointer(e) {
