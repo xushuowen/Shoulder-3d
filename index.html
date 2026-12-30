@@ -204,7 +204,7 @@ function blendCoefs(blend, x, y) {
     return [0, smoothstep(0.07, -0.03, x) * 0.85];
   if (blend === 'nerve_scapula')                         // suprascapular: proximal fixed, distal follows scapula
     return [smoothstep(0.11, 0.05, x), 0];
-  if (blend === 'clavicle') return [0.6, 0];             // clavicle: partial scapular follow
+  if (blend === 'clavicle') return [0, 0];               // clavicle: rigid SC-pivot coupling in applyPose (v11)
   if (blend === 'lig_scapula') return [1, 0];            // both ends scapula/clavicle
   if (blend === 'lig_arm') return [0, 1];                // both ends humerus
   if (blend === 'lig_cuff') {                            // scapula origin, humerus insertion
@@ -255,6 +255,27 @@ function applyPose(p) {
   document.getElementById('scapVal').textContent = Math.round(scapDeg) + '°';
   const [stx, sty, stz] = pose.scapT;
   const hasT = (stx !== 0 || sty !== 0 || stz !== 0);
+  // v11 clavicle coupling: rigid clavicle rotating about the sternoclavicular
+  // joint (medial end fixed on manubrium), lateral end aimed exactly at the
+  // posed acromion point (scapula rotation + scapT). Previous 0.6x rotation
+  // about the glenoid origin detached both ends (medial end swung off the
+  // sternum, lateral end lagged the acromion, scapT only 0.6x applied).
+  // Landmarks measured from GLB: SC = medial-end centroid (x>0.145),
+  // AC0 = lateral-end centroid (x<0.04), matching AC ligament center.
+  // A small along-axis scale (|w|/|v|, 0.89-1.05 across motions) absorbs the
+  // radial distance change so both ends stay attached; shape otherwise rigid.
+  const SC = new THREE.Vector3(0.1533, 0.0060, 0.0542);
+  const AC0 = new THREE.Vector3(0.0311, 0.0339, -0.0118);
+  const targetAC = AC0.clone().applyAxisAngle(axis, scapRad).add(new THREE.Vector3(stx, sty, stz));
+  const v0 = AC0.clone().sub(SC), wv = targetAC.clone().sub(SC);
+  const clavScale = wv.length() / v0.length();
+  const v0hat = v0.clone().normalize();
+  const clavQuat = new THREE.Quaternion().setFromUnitVectors(v0hat, wv.clone().normalize());
+  const clavPoint = (ox, oy, oz) => {
+    const rel = new THREE.Vector3(ox - SC.x, oy - SC.y, oz - SC.z);
+    rel.addScaledVector(v0hat, rel.dot(v0hat) * (clavScale - 1));
+    return rel.applyQuaternion(clavQuat).add(SC);
+  };
   const trigCache = new Map();
   const trig = (th) => {
     const k = Math.round(th * 2000);
@@ -270,8 +291,11 @@ function applyPose(p) {
     const pos = mesh.geometry.attributes.position;
     const nor = mesh.geometry.attributes.normal;
     const pa = pos.array, na = nor.array;
+    const special = (name === 'clavicle' || name === 'ligament_acromioclavicular' ||
+      name === 'ligament_coracoclavicular' || name === 'deltoid_clavicular');
     for (let i = 0; i < coefScap.length; i++) {
-      let x = origPos[i*3], y = origPos[i*3+1], z = origPos[i*3+2];
+      const ox = origPos[i*3], oy = origPos[i*3+1], oz = origPos[i*3+2];
+      let x = ox, y = oy, z = oz;
       let nx = origNor[i*3], ny = origNor[i*3+1], nz = origNor[i*3+2];
       // 1) axial rotation about rest arm axis (0,-1,0), weight = coefTotal
       //    (insertion follows humerus spin, origin stays). Composed before
@@ -297,6 +321,23 @@ function applyPose(p) {
       }
       // 3) scapular translation (protraction/retraction/elevation/depression)
       if (hasT) { const w = coefScap[i]; x += stx*w; y += sty*w; z += stz*w; }
+      // 4) clavicle-coupled structures (v11): clavicle fully rigid about SC;
+      // AC/CC ligaments blend scapula-side -> clavicle-side so both
+      // attachments stay connected; deltoid clavicular origin follows clavicle.
+      if (special) {
+        let wgt = 1;
+        if (name === 'ligament_acromioclavicular') wgt = smoothstep(0.020, 0.034, ox);
+        else if (name === 'ligament_coracoclavicular') wgt = smoothstep(0.014, 0.030, oy);
+        else if (name === 'deltoid_clavicular') wgt = coefScap[i];
+        if (wgt > 0) {
+          const cp = clavPoint(ox, oy, oz);
+          x += (cp.x - x) * wgt; y += (cp.y - y) * wgt; z += (cp.z - z) * wgt;
+          if (name === 'clavicle') {
+            const cn = new THREE.Vector3(origNor[i*3], origNor[i*3+1], origNor[i*3+2]).applyQuaternion(clavQuat);
+            nx = cn.x; ny = cn.y; nz = cn.z;
+          }
+        }
+      }
       pa[i*3] = x; pa[i*3+1] = y; pa[i*3+2] = z;
       na[i*3] = nx; na[i*3+1] = ny; na[i*3+2] = nz;
     }
